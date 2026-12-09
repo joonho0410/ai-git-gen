@@ -62,6 +62,39 @@ class SafeModeTest(unittest.TestCase):
         self.assertIn('password = "[MASKED:SECRET]"', masked)
         self.assertEqual(counter, Counter({"ANTHROPIC_KEY": 1, "GITHUB_TOKEN": 1, "SECRET_ASSIGNMENT": 1}))
 
+    def test_masks_documents_line_values(self):
+        doc = (
+            '+password="hello world"\n'
+            "+password=1234\n"
+            "+DB password: my pass 99\n"
+            "+비밀번호: 한글 비번 1234\n"
+            "+  api_token: abc\n"
+            "+password=\n"
+            "+next line stays\n"
+            "+암호화 방식: AES-256\n"
+        )
+        sent, report = safe_mode.apply_safe_mode([FileDiff("docs/test.txt", doc)])
+        text = sent[0].text
+        for secret in ("hello world", "1234", "my pass 99", "한글 비번", "abc"):
+            self.assertNotIn(secret, text)
+        self.assertIn('+password="[MASKED:SECRET]"', text)
+        self.assertIn("+비밀번호: [MASKED:SECRET]", text)
+        self.assertIn("+password=\n+next line stays", text)  # 빈 값은 다음 줄로 넘어가 가리지 않는다
+        self.assertIn("AES-256", text)  # "암호화"는 비밀번호가 아님
+        more, _ = safe_mode.apply_safe_mode([FileDiff("README.md", "+max_tokens: 16000\n+x-api-key: $AI_API_KEY\n")])
+        self.assertIn("max_tokens: 16000", more[0].text)  # tokens(복수)는 비밀값 이름이 아님
+        self.assertIn("x-api-key: $AI_API_KEY", more[0].text)  # 환경변수 참조는 그대로
+        self.assertEqual(report.masked["SECRET_ASSIGNMENT"], 5)
+
+    def test_code_files_keep_code_but_mask_quoted(self):
+        code = '+password = get_password()\n+token = None\n+password = "hello world"\n+API_KEY=abcdef1234567890\n'
+        sent, _ = safe_mode.apply_safe_mode([FileDiff("app/settings.py", code)])
+        text = sent[0].text
+        self.assertIn("+password = get_password()", text)
+        self.assertIn("+token = None", text)
+        self.assertIn('+password = "[MASKED:SECRET]"', text)
+        self.assertIn("+API_KEY=[MASKED:SECRET]", text)
+
     def test_does_not_mask_plain_code(self):
         code = '+api_key = os.environ.get("ANTHROPIC_API_KEY")\n+token = get_token()\n'
         self.assertEqual(safe_mode.mask_text(code), code)
