@@ -17,7 +17,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from gitgen import ai_client, cli, formatter, safe_mode
+from gitgen import ai_client, cli, dotenv, formatter, safe_mode
 from gitgen.git_collector import FileDiff, parse_status, split_diff
 
 # 실제 키처럼 보이는 문자열이 저장소에 그대로 남지 않도록 조합해서 만든다.
@@ -66,6 +66,33 @@ class SafeModeTest(unittest.TestCase):
         sent, report = safe_mode.apply_safe_mode(files)
         self.assertEqual([f.path for f in sent], ["app.py"])
         self.assertEqual(report.excluded_files, [".env"])
+
+
+# ---------------------------------------------------------------------------
+# .env 로딩
+# ---------------------------------------------------------------------------
+class DotenvTest(unittest.TestCase):
+    def test_parse(self):
+        values = dotenv.parse_dotenv(
+            '# 주석\n\nANTHROPIC_API_KEY="abc def"\nexport AI_API_KEY=xyz  # 메모\nBROKEN LINE\nEMPTY=\n'
+        )
+        self.assertEqual(values, {"ANTHROPIC_API_KEY": "abc def", "AI_API_KEY": "xyz", "EMPTY": ""})
+
+    def test_load_does_not_override_existing(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, ".env")
+            with open(path, "w") as f:
+                f.write("GITGEN_TEST_A=from_file\nGITGEN_TEST_B=from_file\n")
+            os.environ["GITGEN_TEST_A"] = "from_env"
+            try:
+                loaded = dotenv.load_dotenv(path)
+                self.assertEqual(loaded, ["GITGEN_TEST_B"])
+                self.assertEqual(os.environ["GITGEN_TEST_A"], "from_env")
+                self.assertEqual(os.environ["GITGEN_TEST_B"], "from_file")
+            finally:
+                os.environ.pop("GITGEN_TEST_A", None)
+                os.environ.pop("GITGEN_TEST_B", None)
+        self.assertEqual(dotenv.load_dotenv("/nonexistent/.env"), [])
 
 
 # ---------------------------------------------------------------------------
@@ -180,8 +207,11 @@ class CLIFlowTest(unittest.TestCase):
         os.environ["ANTHROPIC_API_KEY"] = "test-key"
         os.environ.pop("AI_API_KEY", None)
         os.environ["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{self.server.server_port}"
+        self.old_env_file = cli.DEFAULT_ENV_FILE
+        cli.DEFAULT_ENV_FILE = os.path.join(self.tmp.name, "no-such.env")
 
     def tearDown(self):
+        cli.DEFAULT_ENV_FILE = self.old_env_file
         os.chdir(self.old_cwd)
         self.tmp.cleanup()
         for k, v in self.env.items():
@@ -211,6 +241,22 @@ class CLIFlowTest(unittest.TestCase):
         code, out = self.run_cli("commit")
         self.assertEqual(code, 1)
         self.assertIn("ANTHROPIC_API_KEY 환경변수가 설정되지 않았습니다", out)
+
+    def test_env_file_provides_key(self):
+        self.change_file()
+        os.environ.pop("ANTHROPIC_API_KEY")
+        env_path = os.path.join(self.tmp.name, "keys.env")
+        with open(env_path, "w") as f:
+            f.write('ANTHROPIC_API_KEY="key-from-file"\n')
+        FakeAPI.responses = [(200, ok_message({"summary": "s", "commit": ALL_RESULT["commit"]}))]
+        try:
+            code, out = self.run_cli("commit", "--env-file", env_path)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(FakeAPI.requests[0]["headers"]["x-api-key"], "key-from-file")
+            self.assertIn("환경변수 로드: ANTHROPIC_API_KEY", out)
+            self.assertNotIn("key-from-file", out)  # 키 값은 출력하지 않는다
+        finally:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
 
     def test_all_flow_single_call(self):
         self.change_file()

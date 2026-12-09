@@ -8,6 +8,7 @@ venv/
 # 비밀 정보
 .env
 .env.*
+!.env.example
 
 # 도구가 저장하는 커밋 메시지 초안
 .commit_msg*.txt
