@@ -152,7 +152,10 @@ class FakeAPI(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         length = int(self.headers["content-length"])
-        FakeAPI.requests.append({"headers": dict(self.headers), "body": json.loads(self.rfile.read(length))})
+        FakeAPI.requests.append(
+            {"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()},
+             "body": json.loads(self.rfile.read(length))}
+        )
         status, payload = FakeAPI.responses.pop(0)
         data = json.dumps(payload).encode()
         self.send_response(status)
@@ -203,9 +206,12 @@ class CLIFlowTest(unittest.TestCase):
             f.write("def add(a, b):\n    return a + b\n")
         subprocess.run(git + ["add", "."], check=True)
         subprocess.run(git + ["commit", "-qm", "init"], check=True)
-        self.env = {k: os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "AI_API_KEY", "ANTHROPIC_BASE_URL")}
+        self.env = {k: os.environ.get(k) for k in (
+            "ANTHROPIC_API_KEY", "AI_API_KEY", "ANTHROPIC_BASE_URL", "AI_BASE_URL", "AI_PROVIDER", "AI_MODEL")}
+        for k in self.env:
+            os.environ.pop(k, None)
         os.environ["ANTHROPIC_API_KEY"] = "test-key"
-        os.environ.pop("AI_API_KEY", None)
+        os.environ["AI_PROVIDER"] = "anthropic"
         os.environ["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{self.server.server_port}"
         self.old_env_file = cli.DEFAULT_ENV_FILE
         cli.DEFAULT_ENV_FILE = os.path.join(self.tmp.name, "no-such.env")
@@ -240,7 +246,7 @@ class CLIFlowTest(unittest.TestCase):
         os.environ.pop("ANTHROPIC_API_KEY")
         code, out = self.run_cli("commit")
         self.assertEqual(code, 1)
-        self.assertIn("ANTHROPIC_API_KEY 환경변수가 설정되지 않았습니다", out)
+        self.assertIn("AI_API_KEY 환경변수가 설정되지 않았습니다", out)
 
     def test_env_file_provides_key(self):
         self.change_file()
@@ -257,6 +263,73 @@ class CLIFlowTest(unittest.TestCase):
             self.assertNotIn("key-from-file", out)  # 키 값은 출력하지 않는다
         finally:
             os.environ.pop("ANTHROPIC_API_KEY", None)
+
+    def test_neito_openai_compatible_flow(self):
+        self.change_file()
+        os.environ.pop("ANTHROPIC_API_KEY")
+        os.environ["AI_PROVIDER"] = "neito-openai"
+        os.environ["AI_API_KEY"] = "sk-cody-test"
+        # 사용자가 전체 경로를 적어도 /chat/completions 가 중복되지 않아야 한다
+        os.environ["AI_BASE_URL"] = os.environ.pop("ANTHROPIC_BASE_URL") + "/v1/chat/completions"
+        content = "```json\n" + json.dumps(ALL_RESULT, ensure_ascii=False) + "\n```"
+        FakeAPI.responses = [(200, {
+            "model": "gpt-5-mini",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+            "usage": {"prompt_tokens": 900, "completion_tokens": 250},
+        })]
+        code, out = self.run_cli("all")
+        self.assertEqual(code, 0, out)
+        req = FakeAPI.requests[0]
+        self.assertEqual(req["path"], "/v1/chat/completions")
+        self.assertEqual(req["headers"]["authorization"], "Bearer sk-cody-test")
+        self.assertNotIn("x-api-key", req["headers"])
+        self.assertEqual(req["body"]["model"], "gpt-5-mini")
+        self.assertEqual([m["role"] for m in req["body"]["messages"]], ["system", "user"])
+        self.assertNotIn("temperature", req["body"])
+        self.assertNotIn("reasoning_effort", req["body"])
+        self.assertIn("provider=neito-openai", out)
+        self.assertIn("feat(calc): 나눗셈 함수 추가", out)
+        self.assertIn("input=900 output=250", out)
+
+    def test_neito_length_and_bad_shape(self):
+        self.change_file()
+        os.environ["AI_PROVIDER"] = "neito-openai"
+        os.environ["AI_BASE_URL"] = os.environ.pop("ANTHROPIC_BASE_URL") + "/v1"
+        FakeAPI.responses = [
+            (200, {"choices": [{"finish_reason": "length", "message": {"content": ""}}]}),
+            (200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"summary": "s"}'}}]}),
+            (404, {"error": {"message": "Not Found", "type": "invalid_request_error"}}),
+        ]
+        code, out = self.run_cli("commit")
+        self.assertEqual(code, 1)
+        self.assertIn("max_tokens 한도", out)
+        code, out = self.run_cli("commit")
+        self.assertEqual(code, 1)
+        self.assertIn("commit 항목이 없습니다", out)
+        code, out = self.run_cli("commit")
+        self.assertIn("HTTP 404", out)
+        self.assertIn("AI_BASE_URL", out)
+
+    def test_neito_messages_flow(self):
+        self.change_file()
+        os.environ.pop("AI_PROVIDER")  # sk-ant- 가 아닌 키 → neito (Messages 형식) 자동 선택
+        os.environ["AI_BASE_URL"] = os.environ.pop("ANTHROPIC_BASE_URL") + "/v1"  # 끝의 /v1 은 떼어 낸다
+        FakeAPI.responses = [(200, ok_message({"summary": "s", "commit": ALL_RESULT["commit"]}))]
+        code, out = self.run_cli("commit")
+        self.assertEqual(code, 0, out)
+        req = FakeAPI.requests[0]
+        self.assertEqual(req["path"], "/v1/messages")
+        self.assertEqual(req["headers"]["x-api-key"], "test-key")
+        self.assertEqual(req["body"]["model"], "claude-opus-4-8")
+        self.assertNotIn("fallbacks", req["body"])
+
+    def test_provider_auto_detect(self):
+        os.environ.pop("AI_PROVIDER")
+        os.environ["ANTHROPIC_API_KEY"] = "sk-" + "ant-whatever"
+        self.assertEqual(ai_client.resolve_provider().name, "anthropic")
+        os.environ["ANTHROPIC_API_KEY"] = "sk-cody-live-whatever"
+        self.assertEqual(ai_client.resolve_provider().name, "neito")
+        self.assertEqual(ai_client.resolve_provider("openai").name, "openai")
 
     def test_all_flow_single_call(self):
         self.change_file()
@@ -291,7 +364,7 @@ class CLIFlowTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         req = FakeAPI.requests[0]
         self.assertEqual(req["body"]["temperature"], 0.2)
-        self.assertEqual(req["headers"]["anthropic-version"], ai_client.LEGACY_API_VERSION)
+        self.assertEqual(req["headers"]["anthropic-version"], ai_client.ANTHROPIC_LEGACY_API_VERSION)
         self.assertNotIn("fallbacks", req["body"])
 
     def test_auth_error_message(self):

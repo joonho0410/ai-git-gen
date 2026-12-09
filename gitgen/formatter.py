@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .prompts import COMMIT_TYPES
+
 COMMIT_TITLE_RECOMMENDED = 50
 COMMIT_TITLE_MAX = 72
 COMMIT_BODY_MAX_BULLETS = 3
@@ -42,6 +44,15 @@ def clean_bullet(text: str) -> str:
     return clean_line(_BULLET_PREFIX.sub("", str(text)))
 
 
+def as_list(value) -> list:
+    """JSON 스키마를 프롬프트로만 지시한 경우 배열 대신 문자열이 올 수 있어 리스트로 맞춘다."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [line for line in value.splitlines() if line.strip()]
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
 def truncate(text: str, limit: int) -> str:
     """limit 글자 이내로 자른다. 가능하면 단어 경계에서 자르고 '…'를 붙인다."""
     if len(text) <= limit:
@@ -56,8 +67,11 @@ def truncate(text: str, limit: int) -> str:
 def render_commit(data: dict) -> Rendered:
     notes: list[str] = []
     ctype = clean_line(data.get("type", "chore")).lower() or "chore"
+    if ctype not in COMMIT_TYPES:
+        notes.append(f"알 수 없는 커밋 type '{ctype}'를 'chore'로 바꿨습니다.")
+        ctype = "chore"
     scope = clean_line(data.get("scope", "")).lower()
-    subject = clean_title(data.get("subject", ""))
+    subject = clean_title(data.get("subject", "")) or "변경 사항 반영"
 
     title = f"{ctype}({scope}): {subject}" if scope else f"{ctype}: {subject}"
     if len(title) > COMMIT_TITLE_MAX and scope:
@@ -67,7 +81,7 @@ def render_commit(data: dict) -> Rendered:
         title = truncate(title, COMMIT_TITLE_MAX)
         notes.append(f"제목이 {COMMIT_TITLE_MAX}자를 넘어 잘라냈습니다.")
 
-    bullets = [b for b in (clean_bullet(x) for x in data.get("body", [])) if b]
+    bullets = [b for b in (clean_bullet(x) for x in as_list(data.get("body"))) if b]
     if len(bullets) > COMMIT_BODY_MAX_BULLETS:
         notes.append(f"본문 불릿 {len(bullets)}개 중 앞의 {COMMIT_BODY_MAX_BULLETS}개만 남겼습니다.")
         bullets = bullets[:COMMIT_BODY_MAX_BULLETS]
@@ -89,7 +103,7 @@ def render_pr(data: dict) -> tuple[Rendered, Rendered]:
     body_notes: list[str] = []
     sections = []
     for key, header in PR_SECTIONS:
-        bullets = [b for b in (clean_bullet(x) for x in data.get(key, [])) if b]
+        bullets = [b for b in (clean_bullet(x) for x in as_list(data.get(key))) if b]
         if not bullets:
             bullets = ["(작성 필요) AI가 이 섹션을 채우지 못했습니다. 직접 작성해 주세요."]
             body_notes.append(f"'{header}' 섹션이 비어 있어 작성 필요 표시를 넣었습니다.")

@@ -9,14 +9,14 @@ import sys
 
 from . import __version__
 from .ai_client import (
-    DEFAULT_EFFORT,
-    DEFAULT_MAX_TOKENS,
-    DEFAULT_MODEL,
     DEFAULT_TIMEOUT,
+    PROVIDERS,
     AIClientError,
     AIRequestOptions,
     build_request,
     get_api_key,
+    resolve_base_url,
+    resolve_provider,
     send,
 )
 from .dotenv import load_dotenv
@@ -56,22 +56,38 @@ def section(title: str, body: str) -> None:
     print(body)
 
 
+def check_shape(data: dict, mode: str) -> None:
+    """프롬프트로만 형식을 지시한 경우(neito/openai) 응답이 스키마 모양인지 확인한다."""
+    needed = {"commit": ["commit"], "pr": ["pr"], "all": ["commit", "pr"]}[mode]
+    missing = [k for k in needed if not isinstance(data.get(k), dict)]
+    if missing:
+        raise AIClientError(
+            f"응답 JSON에 {', '.join(missing)} 항목이 없습니다. 받은 키: {', '.join(data) or '(없음)'}",
+            hint="다시 실행하거나 --model 로 다른 모델을 사용해 보세요.",
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
 
     api = common.add_argument_group("AI API 옵션")
-    api.add_argument("--model", default=DEFAULT_MODEL, help=f"사용할 모델 (기본: {DEFAULT_MODEL})")
+    defaults = ", ".join(f"{p.name}={p.model}" for p in PROVIDERS.values())
     api.add_argument(
-        "--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
-        help=f"응답 최대 토큰 수 — 사고(thinking) 토큰 포함 (기본: {DEFAULT_MAX_TOKENS})",
+        "--provider", default=None, choices=list(PROVIDERS),
+        help="요청 형식/서버 (기본: AI_PROVIDER 환경변수 → 키가 sk-ant- 로 시작하면 anthropic → 그 외 neito)",
+    )
+    api.add_argument("--model", default=None, help=f"사용할 모델 (기본: AI_MODEL 환경변수 또는 {defaults})")
+    api.add_argument(
+        "--max-tokens", type=int, default=None,
+        help="응답 최대 토큰 수 — 추론(thinking) 토큰 포함 (기본: Messages 형식 16000, OpenAI 형식 4000)",
     )
     api.add_argument(
         "--temperature", type=float, default=None,
         help="샘플링 무작위성 0.0~1.0 (기본: 미전송). 최신 모델은 지원하지 않으므로 지원 모델과 함께 사용",
     )
     api.add_argument(
-        "--effort", default=DEFAULT_EFFORT, choices=["low", "medium", "high", "xhigh", "max", "off"],
-        help=f"사고 깊이/토큰 사용량 (기본: {DEFAULT_EFFORT}, off=파라미터 미전송)",
+        "--effort", default=None, choices=["low", "medium", "high", "xhigh", "max", "off"],
+        help="추론 깊이 (neito·anthropic: output_config.effort, 기본 medium / OpenAI 형식: reasoning_effort, 기본 미전송)",
     )
     api.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help=f"요청 타임아웃 초 (기본: {DEFAULT_TIMEOUT})")
 
@@ -113,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
 def run(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     mode = args.command
-    if args.max_tokens <= 0 or args.max_files <= 0 or args.max_lines <= 0:
+    if (args.max_tokens is not None and args.max_tokens <= 0) or args.max_files <= 0 or args.max_lines <= 0:
         error("--max-tokens, --max-files, --max-lines 는 1 이상이어야 합니다.")
         return 2
     if args.temperature is not None and not 0.0 <= args.temperature <= 1.0:
@@ -130,12 +146,26 @@ def run(argv: list[str] | None = None) -> int:
         info(f"{env_file} 에서 환경변수 로드: {', '.join(loaded)}")
 
     # API Key는 dry-run이 아닐 때 가장 먼저 확인해 불필요한 작업을 막는다.
-    if not args.dry_run:
-        try:
+    try:
+        if not args.dry_run:
             get_api_key()
-        except AIClientError as exc:
-            error(str(exc), exc.hint)
-            return 1
+        provider = resolve_provider(args.provider)
+    except AIClientError as exc:
+        error(str(exc), exc.hint)
+        return 1
+    if args.effort == "off":
+        effort = None
+    else:
+        effort = args.effort or provider.effort
+    opts = AIRequestOptions(
+        provider=provider,
+        model=args.model or os.environ.get("AI_MODEL", "").strip() or provider.model,
+        max_tokens=args.max_tokens or provider.max_tokens,
+        base_url=resolve_base_url(provider),
+        temperature=args.temperature,
+        effort=effort,
+        timeout=args.timeout,
+    )
 
     # 1) Git 변경 사항 수집 -------------------------------------------------
     try:
@@ -186,37 +216,39 @@ def run(argv: list[str] | None = None) -> int:
     user_message = build_user_message(
         mode, changes, diff_text, status_text, diffstat(changes), lang=args.lang, context=args.context
     )
-    opts = AIRequestOptions(
-        model=args.model,
-        max_tokens=args.max_tokens,
-        temperature=args.temperature,
-        effort=None if args.effort == "off" else args.effort,
-        timeout=args.timeout,
-    )
-    headers, body = build_request(SYSTEM_PROMPT, user_message, output_schema(mode), opts)
+    request = build_request(SYSTEM_PROMPT, user_message, output_schema(mode), opts)
     if opts.temperature is not None:
-        warn(
-            f"--temperature 지정: API 버전 {headers['anthropic-version']}로 요청합니다. "
-            "최신 모델(예: claude-opus-5-5)은 temperature를 받지 않습니다."
-        )
+        if provider.kind == "anthropic":
+            warn(
+                f"--temperature 지정: API 버전 {request.headers['anthropic-version']}로 요청합니다. "
+                "최신 Claude 모델(예: claude-opus-5-5)은 temperature를 받지 않습니다."
+            )
+        else:
+            warn("--temperature 지정: gpt-5 계열 같은 추론형 모델은 temperature를 거부할 수 있습니다.")
 
     if args.dry_run:
         info("dry-run: API를 호출하지 않습니다. (AI API 호출 횟수: 0회)")
-        section("Request Headers", json.dumps(headers, ensure_ascii=False, indent=2) + "\n(x-api-key는 실제 전송 시에만 추가)")
-        printable = json.loads(json.dumps({k: v for k, v in body.items() if k not in ("system", "messages")}))
-        schema_keys = ", ".join(printable["output_config"]["format"]["schema"]["properties"])
-        printable["output_config"]["format"]["schema"] = f"<JSON schema: {schema_keys}>"
+        auth = "x-api-key" if provider.kind == "anthropic" else "authorization: Bearer <key>"
+        section("Request", f"provider: {provider.name}\nPOST {request.url}\n"
+                + json.dumps(request.headers, ensure_ascii=False, indent=2) + f"\n({auth} 헤더는 실제 전송 시에만 추가)")
+        printable = json.loads(json.dumps({k: v for k, v in request.body.items() if k not in ("system", "messages")}))
+        fmt = printable.get("output_config", {}).get("format")
+        if fmt:
+            fmt["schema"] = f"<JSON schema: {', '.join(fmt['schema']['properties'])}>"
         section("Request Params", json.dumps(printable, ensure_ascii=False, indent=2))
-        section("System Prompt", SYSTEM_PROMPT)
+        system_text = request.body["system"] if "system" in request.body else request.body["messages"][0]["content"]
+        section("System Prompt", system_text)
         section("User Message", user_message)
         print("-" * WIDTH)
         return 0
 
     # 4) API 호출 (1회) -------------------------------------------------------
-    info(f"AI API 요청 중... (model={opts.model}, max_tokens={opts.max_tokens}, "
-         f"effort={opts.effort or '-'}, temperature={opts.temperature if opts.temperature is not None else '-'})")
+    info(f"AI API 요청 중... (provider={provider.name}, POST {request.url})")
+    info(f"  model={opts.model}, max_tokens={opts.max_tokens}, effort={opts.effort or '-'}, "
+         f"temperature={opts.temperature if opts.temperature is not None else '-'}")
     try:
-        result = send(headers, body, opts)
+        result = send(request, opts)
+        check_shape(result.data, mode)
     except AIClientError as exc:
         error(str(exc), exc.hint)
         info("AI API 호출 횟수: 1회 (실패)")
@@ -224,7 +256,7 @@ def run(argv: list[str] | None = None) -> int:
     usage = result.usage
     info(
         f"AI API 호출 횟수: 1회 | 응답 모델: {result.model} | "
-        f"토큰 input={usage.get('input_tokens', '?')} output={usage.get('output_tokens', '?')}"
+        f"토큰 input={usage.get('input') or '?'} output={usage.get('output') or '?'}"
     )
 
     # 5) 후처리 + 검증 + 출력 -------------------------------------------------
