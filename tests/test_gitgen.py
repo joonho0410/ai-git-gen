@@ -49,6 +49,19 @@ class SafeModeTest(unittest.TestCase):
         self.assertIn("API_KEY", masked)  # 변수명은 남는다
         self.assertGreaterEqual(sum(counter.values()), 7)
 
+    def test_already_masked_value_is_not_masked_again(self):
+        from collections import Counter
+
+        counter: Counter = Counter()
+        masked = safe_mode.mask_text(
+            f'+api_key = "{FAKE_ANTHROPIC_KEY}"\n+token: "{FAKE_GITHUB_TOKEN}"\n+password = "hunter2!"\n', counter
+        )
+        # 구체적인 종류 표시가 SECRET으로 덮어써지지 않고, 값 1개당 1건으로 센다
+        self.assertIn('api_key = "[MASKED:API_KEY]"', masked)
+        self.assertIn('token: "[MASKED:GITHUB_TOKEN]"', masked)
+        self.assertIn('password = "[MASKED:SECRET]"', masked)
+        self.assertEqual(counter, Counter({"ANTHROPIC_KEY": 1, "GITHUB_TOKEN": 1, "SECRET_ASSIGNMENT": 1}))
+
     def test_does_not_mask_plain_code(self):
         code = '+api_key = os.environ.get("ANTHROPIC_API_KEY")\n+token = get_token()\n'
         self.assertEqual(safe_mode.mask_text(code), code)
