@@ -60,7 +60,10 @@ def get_api_key() -> str:
             return value
     raise AIClientError(
         "ANTHROPIC_API_KEY 환경변수가 설정되지 않았습니다.",
-        hint='예) export ANTHROPIC_API_KEY="YOUR_KEY"   (AI_API_KEY 이름도 인식합니다)',
+        hint=(
+            '도구 폴더의 .env 파일에 ANTHROPIC_API_KEY=YOUR_KEY 를 적거나 (cp .env.example .env), '
+            '예) export ANTHROPIC_API_KEY="YOUR_KEY" 로 설정하세요. (AI_API_KEY 이름도 인식합니다)'
+        ),
     )
 
 

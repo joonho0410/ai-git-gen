@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from . import __version__
@@ -18,6 +19,7 @@ from .ai_client import (
     get_api_key,
     send,
 )
+from .dotenv import load_dotenv
 from .formatter import (
     render_commit,
     render_pr,
@@ -30,6 +32,8 @@ from .prompts import SYSTEM_PROMPT, build_user_message, diffstat, output_schema
 from .safe_mode import DEFAULT_MAX_FILES, DEFAULT_MAX_LINES, apply_safe_mode, mask_text
 
 LARGE_DIFF_WARN_LINES = 3000
+# 도구 폴더(main.py가 있는 곳)의 .env — 어느 프로젝트에서 실행해도 같은 키 파일을 쓴다.
+DEFAULT_ENV_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
 WIDTH = 60
 
 
@@ -88,6 +92,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     out = common.add_argument_group("출력 옵션")
     out.add_argument("--dry-run", action="store_true", help="API를 호출하지 않고 전송될 요청 내용만 출력")
+    inp.add_argument(
+        "--env-file", default=None, metavar="PATH",
+        help="API Key를 읽을 .env 파일 (기본: 도구 폴더의 .env). 이미 설정된 환경변수가 우선",
+    )
     out.add_argument("--save", metavar="PATH", default=None, help="커밋 메시지를 파일로 저장 (git commit -F PATH 로 사용)")
 
     parser = argparse.ArgumentParser(
@@ -111,6 +119,15 @@ def run(argv: list[str] | None = None) -> int:
     if args.temperature is not None and not 0.0 <= args.temperature <= 1.0:
         error("--temperature 는 0.0~1.0 사이여야 합니다.")
         return 2
+
+    # .env 파일의 값을 환경변수로 등록한다. (export 로 이미 설정한 값이 있으면 그 값을 쓴다)
+    env_file = args.env_file or DEFAULT_ENV_FILE
+    if args.env_file and not os.path.isfile(env_file):
+        error(f"--env-file 로 지정한 파일이 없습니다: {env_file}")
+        return 1
+    loaded = load_dotenv(env_file)
+    if loaded:
+        info(f"{env_file} 에서 환경변수 로드: {', '.join(loaded)}")
 
     # API Key는 dry-run이 아닐 때 가장 먼저 확인해 불필요한 작업을 막는다.
     if not args.dry_run:
