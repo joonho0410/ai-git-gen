@@ -353,9 +353,21 @@ Authorization: Bearer $AI_API_KEY
 
 | 정책 | 기준 |
 |---|---|
-| **(A) 마스킹** | Anthropic/OpenAI/Google API Key, AWS Access Key, GitHub/Slack 토큰, JWT, `Bearer` 토큰, PEM 개인키, `password = "…"` / `API_KEY=…` 형태의 값, 이메일, 휴대폰 번호, 주민등록번호 → `[MASKED:종류]` |
+| **(A) 마스킹** | Anthropic/OpenAI/Google API Key, AWS Access Key, GitHub/Slack 토큰, JWT, `Bearer` 토큰, PEM 개인키, 비밀값 대입(아래 표), 이메일, 휴대폰 번호, 주민등록번호 → `[MASKED:종류]` |
 | **(B) 전송 제한** | 최대 **10개 파일**, 최대 **200줄** (`--max-files`, `--max-lines`로 조정). 넘는 파일은 이름과 +/- 줄 수만 전달 |
 | **민감 파일 제외** | `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `id_rsa*`, `credentials*.json`, `*secret*`, `.npmrc`, `.netrc` 등은 내용을 보내지 않음 |
+
+**비밀값 대입 규칙** — 이름에 `password`, `passwd`, `pwd`, `secret`, `token`, `api_key`, `access_key`, `private_key`, `비밀번호`, `패스워드`, `비번`, `암호`, `토큰`, `인증키`, `시크릿`이 들어가고 `=` 또는 `:`로 값을 넣는 경우입니다. 코드 파일과 문서 파일은 규칙이 다릅니다.
+
+| 예 | 문서 (`.txt` `.md` `.env` `.yaml` `.json` 등) | 코드 (`.py` `.js` `.java` 등) |
+|---|---|---|
+| `password="hello world"` | 따옴표 안 값 마스킹 | 따옴표 안 값 마스킹 |
+| `password=1234`, `비밀번호: 내 비번 1234` | 줄 끝까지 마스킹 | 그대로 (12자 이상만 마스킹) |
+| `API_KEY=abcdef1234567890` | 마스킹 | 마스킹 |
+| `password = get_password()`, `token = None` | 마스킹 | 그대로 (코드이므로) |
+| `max_tokens: 16000`, `x-api-key: $AI_API_KEY`, `암호화 방식: AES` | 그대로 | 그대로 |
+
+코드 파일에서 짧은 값을 따옴표 없이 대입하면(`password = abc123`) 변수인지 값인지 구별할 수 없어서 가리지 않습니다. 이런 값은 커밋하지 않는 것이 우선입니다.
 
 - 실행 로그에 마스킹 건수, 전송 줄 수, 제외된 파일이 표시됩니다.
 - `--dry-run`으로 실제 전송될 프롬프트를 미리 확인할 수 있습니다.
