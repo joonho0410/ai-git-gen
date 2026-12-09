@@ -56,9 +56,10 @@ MASK_RULES: list[tuple[str, re.Pattern[str], str]] = [
     ("JWT", re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"), "[MASKED:JWT]"),
     ("BEARER", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]{16,}=*"), "Bearer [MASKED:TOKEN]"),
     # password = "abcd", "secret": "..."  → 변수명은 남기고 따옴표 안의 값만 가린다
+    # 앞 규칙이 이미 가린 값(api_key = "[MASKED:API_KEY]")은 다시 가리지 않는다. (종류 표시·건수 유지)
     (
         "SECRET_ASSIGNMENT",
-        re.compile(_SECRET_NAME + r"([\"'])([^\"'\s]{4,})\2"),
+        re.compile(_SECRET_NAME + r"([\"'])(?![^\"'\s]*\[MASKED:)([^\"'\s]{4,})\2"),
         r"\1\2[MASKED:SECRET]\2",
     ),
     # API_KEY=abcdef123456 (.env / yaml 형태의 따옴표 없는 값) — 코드 식별자 오탐을 줄이려고 12자 이상만
