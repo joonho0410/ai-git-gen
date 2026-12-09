@@ -32,21 +32,41 @@ pip install -r requirements.txt    # 외부 의존성은 requests 하나
 
 ## 2. 환경변수(API Key) 설정
 
-API Key는 코드에 넣지 않고 **환경변수로만** 읽습니다. ([Claude Console](https://platform.claude.com/)에서 발급)
+API Key는 코드에 넣지 않고 **환경변수로** 읽습니다. ([Claude Console](https://platform.claude.com/)에서 발급. claude.ai의 Pro/Max 구독과는 별도로 결제하는 서비스입니다)
+
+### 방법 1: `.env` 파일 (권장)
 
 ```bash
-# macOS / Linux (현재 터미널에만 적용)
-export ANTHROPIC_API_KEY="YOUR_KEY"
+cp .env.example .env      # 도구 폴더(main.py가 있는 곳)에 복사
+chmod 600 .env            # 내 계정만 읽을 수 있게 (macOS / Linux)
+```
 
-# 계속 쓰려면 ~/.zshrc 또는 ~/.bashrc 에 위 줄을 추가
+`.env`를 열어 `YOUR_KEY` 자리에 발급받은 키를 넣습니다.
+
+```dotenv
+ANTHROPIC_API_KEY=sk-ant-...
+```
+
+- 실행할 때마다 `.env`를 읽어 **환경변수로 등록**합니다. 로그에는 키 이름만 나오고 값은 출력하지 않습니다.
+- `.env`는 `.gitignore`에 들어 있어 커밋되지 않습니다. 저장소에 올라가는 것은 키가 없는 `.env.example`뿐입니다.
+- 도구 폴더의 `.env`를 읽으므로 다른 프로젝트 루트에서 실행해도 같은 키를 씁니다. 다른 파일을 쓰려면 `--env-file PATH`로 지정합니다.
+- 안전 모드는 diff에 `.env` 파일이 있어도 그 내용을 전송하지 않습니다.
+
+> README, 코드, `.env.example`처럼 커밋되는 파일에는 실제 키를 절대 적지 마세요. 공개 저장소에 올라간 키는 바로 악용될 수 있습니다. 실수로 올렸다면 Console에서 그 키를 즉시 폐기(revoke)하고 새로 발급하세요.
+
+### 방법 2: 터미널에서 직접 설정
+
+```bash
+# macOS / Linux (현재 터미널에만 적용, 계속 쓰려면 ~/.zshrc 등에 추가)
+export ANTHROPIC_API_KEY="YOUR_KEY"
 
 # Windows PowerShell
 $env:ANTHROPIC_API_KEY="YOUR_KEY"
 ```
 
+- 이미 설정된 환경변수가 `.env`보다 우선합니다.
 - `AI_API_KEY` 이름으로 설정해도 인식합니다. (`ANTHROPIC_API_KEY`가 우선)
 - 프록시/게이트웨이를 쓰는 경우 `ANTHROPIC_BASE_URL`로 주소를 바꿀 수 있습니다.
-- `.env` 파일에 키를 저장한다면 `.gitignore`에 포함되어 있는지 꼭 확인하세요. (이 저장소는 포함됨)
 
 ## 3. 사용법
 
@@ -81,6 +101,7 @@ python ~/tools/ai-git-gen/main.py commit
 | `--max-files` / `--max-lines` | `10` / `200` | 안전 모드에서 전송할 최대 파일 수 / diff 줄 수 |
 | `--dry-run` | - | API를 호출하지 않고, 전송될 헤더·파라미터·프롬프트만 출력 (API Key 불필요) |
 | `--save PATH` | - | 커밋 메시지를 파일로 저장 → 검토 후 `git commit -F PATH` |
+| `--env-file PATH` | 도구 폴더의 `.env` | API Key를 읽을 파일 |
 | `--timeout` | `120` | 요청 타임아웃(초) |
 
 ### 사용 예시
@@ -181,7 +202,7 @@ feat: git diff 기반 커밋/PR 초안 자동 생성 기능 추가
 ```text
 $ python main.py commit            # API Key 미설정
 [ERROR] ANTHROPIC_API_KEY 환경변수가 설정되지 않았습니다.
-        예) export ANTHROPIC_API_KEY="YOUR_KEY"   (AI_API_KEY 이름도 인식합니다)
+        도구 폴더의 .env 파일에 ANTHROPIC_API_KEY=YOUR_KEY 를 적거나 (cp .env.example .env), 예) export ANTHROPIC_API_KEY="YOUR_KEY" 로 설정하세요. (AI_API_KEY 이름도 인식합니다)
 
 $ python main.py commit            # 변경 사항 없음
 [INFO] 현재 브랜치: main
@@ -203,7 +224,7 @@ $ cd src && python ../main.py commit   # 저장소 루트가 아님
 
 | 상황 | 처리 |
 |---|---|
-| API Key 없음 | 호출 전에 중단, 설정 방법 안내 |
+| API Key 없음 | `.env`와 환경변수 모두 없으면 호출 전에 중단, 설정 방법 안내 |
 | 네트워크 오류 / 타임아웃 | 원인(연결 실패, 시간 초과)과 확인할 점 출력 |
 | HTTP 4xx/5xx | 상태 코드 + API의 `error.type`/`message` + 상태별 조치 안내 (401 키 확인, 404 모델명, 429 한도 등) |
 | `stop_reason: max_tokens` | 응답이 잘렸음을 알리고 `--max-tokens` 증가 안내 |
@@ -299,6 +320,7 @@ content-type: application/json
 .
 ├── main.py                 # 실행 진입점 (python main.py ...)
 ├── gitgen/
+│   ├── dotenv.py           # .env 파일을 읽어 환경변수로 등록
 │   ├── cli.py              # 옵션 파싱과 전체 흐름(수집 → 안전 모드 → 요청 → 검증 → 출력)
 │   ├── git_collector.py    # git status / git diff 실행 및 파일 단위 파싱
 │   ├── safe_mode.py        # 마스킹 규칙, 민감 파일 제외, 전송량 제한
@@ -306,6 +328,7 @@ content-type: application/json
 │   ├── ai_client.py        # Claude Messages API REST 호출, 응답/오류 처리
 │   └── formatter.py        # 템플릿 조립, 길이/섹션 후처리와 검증
 ├── tests/test_gitgen.py    # 단위 + 가짜 API 서버를 이용한 전체 흐름 테스트
+├── .env.example            # API Key 설정 템플릿 (복사해서 .env로 사용)
 ├── requirements.txt
 └── README.md
 ```
@@ -329,3 +352,4 @@ python -m unittest discover -s tests -v
 | `feature/ai-client` | Claude API REST 연동과 오류 처리 |
 | `feature/commit-pr-generator` | 프롬프트, 출력 검증, CLI 명령 |
 | `docs/readme` | 사용 가이드 |
+| `feature/dotenv` | `.env` 파일로 API Key 설정 |
