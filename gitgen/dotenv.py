@@ -35,7 +35,7 @@ def load_dotenv(path: str) -> list[str]:
     """path의 .env를 읽어 os.environ에 없는 항목만 등록하고, 등록한 키 이름 목록을 반환한다."""
     if not os.path.isfile(path):
         return []
-    with open(path, encoding="utf-8") as fp:
+    with open(path, encoding="utf-8-sig") as fp:  # 메모장 등이 붙이는 BOM 제거
         values = parse_dotenv(fp.read())
     loaded = []
     for key, value in values.items():
