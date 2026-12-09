@@ -1,0 +1,255 @@
+"""명령행 진입점: 수집 → (안전 모드) → 프롬프트 구성 → AI API 1회 호출 → 후처리/검증 → 출력"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from . import __version__
+from .ai_client import (
+    DEFAULT_EFFORT,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_MODEL,
+    DEFAULT_TIMEOUT,
+    AIClientError,
+    AIRequestOptions,
+    build_request,
+    get_api_key,
+    send,
+)
+from .formatter import (
+    render_commit,
+    render_pr,
+    validate_commit_message,
+    validate_pr_body,
+    validate_pr_title,
+)
+from .git_collector import GitError, collect_changes, ensure_repo_root
+from .prompts import SYSTEM_PROMPT, build_user_message, diffstat, output_schema
+from .safe_mode import DEFAULT_MAX_FILES, DEFAULT_MAX_LINES, apply_safe_mode, mask_text
+
+LARGE_DIFF_WARN_LINES = 3000
+WIDTH = 60
+
+
+def info(msg: str) -> None:
+    print(f"[INFO] {msg}")
+
+
+def warn(msg: str) -> None:
+    print(f"[WARN] {msg}")
+
+
+def error(msg: str, hint: str | None = None) -> None:
+    print(f"[ERROR] {msg}", file=sys.stderr)
+    if hint:
+        print(f"        {hint}", file=sys.stderr)
+
+
+def section(title: str, body: str) -> None:
+    print(f"\n{f' {title} ':-^{WIDTH}}")
+    print(body)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+
+    api = common.add_argument_group("AI API 옵션")
+    api.add_argument("--model", default=DEFAULT_MODEL, help=f"사용할 모델 (기본: {DEFAULT_MODEL})")
+    api.add_argument(
+        "--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
+        help=f"응답 최대 토큰 수 — 사고(thinking) 토큰 포함 (기본: {DEFAULT_MAX_TOKENS})",
+    )
+    api.add_argument(
+        "--temperature", type=float, default=None,
+        help="샘플링 무작위성 0.0~1.0 (기본: 미전송). 최신 모델은 지원하지 않으므로 지원 모델과 함께 사용",
+    )
+    api.add_argument(
+        "--effort", default=DEFAULT_EFFORT, choices=["low", "medium", "high", "xhigh", "max", "off"],
+        help=f"사고 깊이/토큰 사용량 (기본: {DEFAULT_EFFORT}, off=파라미터 미전송)",
+    )
+    api.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help=f"요청 타임아웃 초 (기본: {DEFAULT_TIMEOUT})")
+
+    inp = common.add_argument_group("입력/안전 옵션")
+    inp.add_argument(
+        "--source", default="auto", choices=["auto", "staged", "all"],
+        help="수집 범위. auto=staged가 있으면 staged만, 없으면 작업 트리 전체 (기본: auto)",
+    )
+    inp.add_argument("--base", default=None, help="PR 기준 브랜치. 지정 시 `git diff <base>...HEAD` 사용 (예: main)")
+    inp.add_argument("--context", default=None, help="변경 이유/요구사항 등 프롬프트에 추가할 설명")
+    inp.add_argument("--lang", default="ko", choices=["ko", "en"], help="출력 언어 (기본: ko)")
+    inp.add_argument(
+        "--safe-mode", action=argparse.BooleanOptionalAction, default=True,
+        help="민감정보 마스킹 + 전송량 제한 (기본: 켜짐, 끄려면 --no-safe-mode)",
+    )
+    inp.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES, help=f"안전 모드 최대 전송 파일 수 (기본: {DEFAULT_MAX_FILES})")
+    inp.add_argument("--max-lines", type=int, default=DEFAULT_MAX_LINES, help=f"안전 모드 최대 전송 diff 줄 수 (기본: {DEFAULT_MAX_LINES})")
+
+    out = common.add_argument_group("출력 옵션")
+    out.add_argument("--dry-run", action="store_true", help="API를 호출하지 않고 전송될 요청 내용만 출력")
+    out.add_argument("--save", metavar="PATH", default=None, help="커밋 메시지를 파일로 저장 (git commit -F PATH 로 사용)")
+
+    parser = argparse.ArgumentParser(
+        prog="python main.py",
+        description="git status / git diff 를 바탕으로 커밋 메시지와 PR 초안을 AI로 생성합니다.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="{commit,pr,all}")
+    sub.add_parser("commit", parents=[common], help="커밋 메시지 생성")
+    sub.add_parser("pr", parents=[common], help="PR 제목/본문 생성")
+    sub.add_parser("all", parents=[common], help="커밋 메시지 + PR 초안을 한 번의 호출로 생성")
+    return parser
+
+
+def run(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    mode = args.command
+    if args.max_tokens <= 0 or args.max_files <= 0 or args.max_lines <= 0:
+        error("--max-tokens, --max-files, --max-lines 는 1 이상이어야 합니다.")
+        return 2
+    if args.temperature is not None and not 0.0 <= args.temperature <= 1.0:
+        error("--temperature 는 0.0~1.0 사이여야 합니다.")
+        return 2
+
+    # API Key는 dry-run이 아닐 때 가장 먼저 확인해 불필요한 작업을 막는다.
+    if not args.dry_run:
+        try:
+            get_api_key()
+        except AIClientError as exc:
+            error(str(exc), exc.hint)
+            return 1
+
+    # 1) Git 변경 사항 수집 -------------------------------------------------
+    try:
+        ensure_repo_root()
+        changes = collect_changes(source=args.source, base=args.base)
+    except GitError as exc:
+        error(str(exc))
+        return 1
+
+    info(f"현재 브랜치: {changes.branch}")
+    info(f"Git status 수집 완료: {len(changes.entries)}개 파일 변경 감지")
+    if changes.is_empty:
+        target = "PR 초안" if mode == "pr" else "커밋 메시지"
+        info(f"변경 사항이 없습니다. {target}를 생성하지 않고 종료합니다.")
+        if args.source == "staged":
+            info("staged 변경이 없습니다. `git add` 후 다시 실행하거나 --source all 을 사용하세요.")
+        return 0
+    info(f"Git diff 수집 완료: {len(changes.files)}개 파일, {changes.diff_line_count}줄 ({changes.source})")
+
+    # 2) 안전 모드 -----------------------------------------------------------
+    files = changes.files
+    status_text = changes.status_text
+    if args.safe_mode:
+        files, report = apply_safe_mode(files, max_files=args.max_files, max_lines=args.max_lines)
+        status_text = mask_text(status_text)
+        info(
+            f"safe-mode ON: 마스킹 {report.masked_total}건, 전송 {report.sent_lines}/{report.original_lines}줄 "
+            f"(최대 {args.max_files}파일/{args.max_lines}줄)"
+        )
+        for rule, n in sorted(report.masked.items()):
+            info(f"  - 마스킹 {rule}: {n}건")
+        if report.excluded_files:
+            warn(f"민감 파일로 판단되어 내용 제외: {', '.join(report.excluded_files)}")
+        if report.omitted_files:
+            warn(f"파일 수/줄 수 제한으로 제외(파일명만 전달): {', '.join(report.omitted_files)}")
+        if report.truncated_files:
+            warn(f"줄 수 제한으로 일부만 전송: {', '.join(report.truncated_files)}")
+    else:
+        warn("safe-mode OFF: diff 원문이 마스킹 없이 그대로 전송됩니다.")
+        if changes.diff_line_count > LARGE_DIFF_WARN_LINES:
+            warn(f"diff가 {changes.diff_line_count}줄로 큽니다. 비용이 커질 수 있습니다.")
+
+    diff_text = "".join(f.text if f.text.endswith("\n") else f.text + "\n" for f in files)
+    if not diff_text.strip():
+        warn("전송할 diff 내용이 없습니다 (모두 제외됨). 파일 목록만으로 생성합니다.")
+
+    # 3) 프롬프트 + 요청 구성 -------------------------------------------------
+    user_message = build_user_message(
+        mode, changes, diff_text, status_text, diffstat(changes), lang=args.lang, context=args.context
+    )
+    opts = AIRequestOptions(
+        model=args.model,
+        max_tokens=args.max_tokens,
+        temperature=args.temperature,
+        effort=None if args.effort == "off" else args.effort,
+        timeout=args.timeout,
+    )
+    headers, body = build_request(SYSTEM_PROMPT, user_message, output_schema(mode), opts)
+    if opts.temperature is not None:
+        warn(
+            f"--temperature 지정: API 버전 {headers['anthropic-version']}로 요청합니다. "
+            "최신 모델(예: claude-opus-5-5)은 temperature를 받지 않습니다."
+        )
+
+    if args.dry_run:
+        info("dry-run: API를 호출하지 않습니다. (AI API 호출 횟수: 0회)")
+        section("Request Headers", json.dumps(headers, ensure_ascii=False, indent=2) + "\n(x-api-key는 실제 전송 시에만 추가)")
+        printable = json.loads(json.dumps({k: v for k, v in body.items() if k not in ("system", "messages")}))
+        schema_keys = ", ".join(printable["output_config"]["format"]["schema"]["properties"])
+        printable["output_config"]["format"]["schema"] = f"<JSON schema: {schema_keys}>"
+        section("Request Params", json.dumps(printable, ensure_ascii=False, indent=2))
+        section("System Prompt", SYSTEM_PROMPT)
+        section("User Message", user_message)
+        print("-" * WIDTH)
+        return 0
+
+    # 4) API 호출 (1회) -------------------------------------------------------
+    info(f"AI API 요청 중... (model={opts.model}, max_tokens={opts.max_tokens}, "
+         f"effort={opts.effort or '-'}, temperature={opts.temperature if opts.temperature is not None else '-'})")
+    try:
+        result = send(headers, body, opts)
+    except AIClientError as exc:
+        error(str(exc), exc.hint)
+        info("AI API 호출 횟수: 1회 (실패)")
+        return 1
+    usage = result.usage
+    info(
+        f"AI API 호출 횟수: 1회 | 응답 모델: {result.model} | "
+        f"토큰 input={usage.get('input_tokens', '?')} output={usage.get('output_tokens', '?')}"
+    )
+
+    # 5) 후처리 + 검증 + 출력 -------------------------------------------------
+    data = result.data
+    print("[DONE] " + {"commit": "커밋 메시지", "pr": "PR 초안", "all": "커밋 메시지 + PR 초안"}[mode] + " 생성 완료")
+
+    stat_lines = "\n".join(f"  {e.code} {e.path}  ({e.label})" for e in changes.entries) or "  (status 항목 없음)"
+    section("Change Summary", f"{str(data.get('summary', '')).strip()}\n\n변경 파일:\n{stat_lines}")
+
+    checks: list[str] = []
+    notes: list[str] = []
+    if "commit" in data:
+        commit = render_commit(data["commit"])
+        notes += commit.notes
+        checks += validate_commit_message(commit.text)
+        section("Commit Message", commit.text)
+        if args.save:
+            with open(args.save, "w", encoding="utf-8") as fp:
+                fp.write(commit.text + "\n")
+    if "pr" in data:
+        title, pr_body = render_pr(data["pr"])
+        notes += title.notes + pr_body.notes
+        checks += validate_pr_title(title.text) + validate_pr_body(pr_body.text)
+        section("PR Title", title.text)
+        section("PR Body", pr_body.text)
+    print("-" * WIDTH)
+
+    for n in notes:
+        info(f"후처리: {n}")
+    for c in checks:
+        print(f"[CHECK] {c}")
+    if not checks:
+        print("[CHECK] 형식 검증 통과 (제목 길이 / 템플릿 섹션 / 불릿)")
+    if args.save and "commit" in data:
+        info(f"커밋 메시지를 {args.save} 에 저장했습니다. 검토 후: git commit -F {args.save}")
+    info("생성된 문구는 초안입니다. 내용을 검토한 뒤 적용하세요.")
+    return 1 if any(c.startswith("[ERROR]") for c in checks) else 0
+
+
+def main() -> None:
+    try:
+        sys.exit(run())
+    except KeyboardInterrupt:
+        error("사용자가 중단했습니다.")
+        sys.exit(130)

@@ -1,0 +1,283 @@
+"""외부 네트워크 없이 실행되는 테스트.
+
+    python -m unittest discover -s tests -v
+
+AI API는 로컬 가짜 서버(ANTHROPIC_BASE_URL)로 대체해 요청 구성/응답 처리/오류 처리를 검증한다.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from gitgen import ai_client, cli, formatter, safe_mode
+from gitgen.git_collector import FileDiff, parse_status, split_diff
+
+# 실제 키처럼 보이는 문자열이 저장소에 그대로 남지 않도록 조합해서 만든다.
+FAKE_ANTHROPIC_KEY = "sk-" + "ant-" + "api03-" + "x" * 30
+FAKE_GITHUB_TOKEN = "gh" + "p_" + "A1b2C3d4" * 5
+
+
+# ---------------------------------------------------------------------------
+# safe mode
+# ---------------------------------------------------------------------------
+class SafeModeTest(unittest.TestCase):
+    def test_masks_keys_emails_and_assignments(self):
+        text = (
+            f'+API_KEY = "{FAKE_ANTHROPIC_KEY}"\n'
+            f"+token: {FAKE_GITHUB_TOKEN}\n"
+            "+contact = dev.team@example.com\n"
+            '+password = "hunter2!"\n'
+            "+DB_PASSWORD=supersecretvalue123\n"
+            "+aws = AKIAIOSFODNN7EXAMPLE\n"
+            "+phone 010-1234-5678\n"
+        )
+        from collections import Counter
+
+        counter: Counter = Counter()
+        masked = safe_mode.mask_text(text, counter)
+        for secret in (FAKE_ANTHROPIC_KEY, FAKE_GITHUB_TOKEN, "dev.team@example.com", "hunter2!",
+                       "supersecretvalue123", "AKIAIOSFODNN7EXAMPLE", "010-1234-5678"):
+            self.assertNotIn(secret, masked)
+        self.assertIn("API_KEY", masked)  # 변수명은 남는다
+        self.assertGreaterEqual(sum(counter.values()), 7)
+
+    def test_does_not_mask_plain_code(self):
+        code = '+api_key = os.environ.get("ANTHROPIC_API_KEY")\n+token = get_token()\n'
+        self.assertEqual(safe_mode.mask_text(code), code)
+
+    def test_limits_files_and_lines(self):
+        files = [FileDiff(f"f{i}.py", "".join(f"+line {j}\n" for j in range(50))) for i in range(15)]
+        sent, report = safe_mode.apply_safe_mode(files, max_files=10, max_lines=120)
+        self.assertEqual(len(sent), 3)  # 50 + 50 + 20(잘림)
+        self.assertLessEqual(report.sent_lines, 121)  # 120줄 + 생략 안내 1줄
+        self.assertEqual(report.truncated_files, ["f2.py"])
+        self.assertEqual(len(report.omitted_files), 12)
+
+    def test_excludes_sensitive_files(self):
+        files = [FileDiff(".env", "+KEY=abc\n"), FileDiff("app.py", "+print(1)\n")]
+        sent, report = safe_mode.apply_safe_mode(files)
+        self.assertEqual([f.path for f in sent], ["app.py"])
+        self.assertEqual(report.excluded_files, [".env"])
+
+
+# ---------------------------------------------------------------------------
+# formatter (후처리 + 검증)
+# ---------------------------------------------------------------------------
+class FormatterTest(unittest.TestCase):
+    def test_commit_render_and_validate(self):
+        r = formatter.render_commit(
+            {"type": "feat", "scope": "cli", "subject": "커밋 메시지 생성 명령 추가.",
+             "body": ["- cli.py에 commit 명령 추가", "* 길이 검증 적용"]}
+        )
+        self.assertEqual(r.text.splitlines()[0], "feat(cli): 커밋 메시지 생성 명령 추가")
+        self.assertIn("- cli.py에 commit 명령 추가", r.text)
+        self.assertNotIn("- - ", r.text)
+        self.assertEqual(formatter.validate_commit_message(r.text), [])
+
+    def test_commit_title_is_trimmed_to_72(self):
+        r = formatter.render_commit({"type": "fix", "scope": "very-long-scope", "subject": "word " * 30, "body": []})
+        self.assertLessEqual(len(r.text), 72)
+        self.assertTrue(r.notes)
+
+    def test_pr_body_has_sections_even_if_empty(self):
+        title, body = formatter.render_pr({"title": "x" * 100, "why": ["배경"], "what": [], "how_to_test": ["실행"]})
+        self.assertLessEqual(len(title.text), 80)
+        self.assertEqual(formatter.validate_pr_body(body.text), [])
+        self.assertIn("## What\n- (작성 필요)", body.text)
+
+    def test_validate_pr_body_detects_missing(self):
+        issues = formatter.validate_pr_body("## Why\n- a\n\n## What\n")
+        self.assertTrue(any("What" in i for i in issues))
+        self.assertTrue(any("How to Test" in i for i in issues))
+
+
+# ---------------------------------------------------------------------------
+# git 출력 파싱
+# ---------------------------------------------------------------------------
+class GitParseTest(unittest.TestCase):
+    def test_parse_status(self):
+        branch, entries = parse_status("## feature/x...origin/feature/x [ahead 1]\n M a.py\nA  b.py\n?? c.py\n")
+        self.assertEqual(branch, "feature/x")
+        self.assertEqual([e.path for e in entries], ["a.py", "b.py", "c.py"])
+        self.assertEqual(entries[2].label, "새 파일(untracked)")
+
+    def test_split_diff(self):
+        diff = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n+x\ndiff --git a/b.py b/b.py\n-y\n"
+        files = split_diff(diff)
+        self.assertEqual([f.path for f in files], ["a.py", "b.py"])
+        self.assertEqual((files[0].added, files[1].removed), (1, 1))
+
+
+# ---------------------------------------------------------------------------
+# AI API (가짜 서버) + CLI 전체 흐름
+# ---------------------------------------------------------------------------
+class FakeAPI(BaseHTTPRequestHandler):
+    responses: list[tuple[int, dict]] = []
+    requests: list[dict] = []
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers["content-length"])
+        FakeAPI.requests.append({"headers": dict(self.headers), "body": json.loads(self.rfile.read(length))})
+        status, payload = FakeAPI.responses.pop(0)
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+def ok_message(data: dict) -> dict:
+    return {
+        "model": "claude-opus-5-5",
+        "stop_reason": "end_turn",
+        "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+        "usage": {"input_tokens": 1200, "output_tokens": 300},
+    }
+
+
+ALL_RESULT = {
+    "summary": "계산기 모듈에 나눗셈 함수를 추가했습니다.",
+    "commit": {"type": "feat", "scope": "calc", "subject": "나눗셈 함수 추가", "body": ["calc.py에 divide 추가"]},
+    "pr": {"title": "feat: 나눗셈 함수 추가", "why": ["나눗셈 기능 요청"], "what": ["calc.py에 divide 추가"],
+           "how_to_test": ["python -c 'import calc; print(calc.divide(4, 2))'"]},
+}
+
+
+class CLIFlowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = HTTPServer(("127.0.0.1", 0), FakeAPI)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def setUp(self):
+        FakeAPI.responses, FakeAPI.requests = [], []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+        git = ["git", "-c", "user.name=test", "-c", "user.email=test@localhost"]
+        subprocess.run(["git", "init", "-q", "-b", "main"], check=True)
+        with open("calc.py", "w") as f:
+            f.write("def add(a, b):\n    return a + b\n")
+        subprocess.run(git + ["add", "."], check=True)
+        subprocess.run(git + ["commit", "-qm", "init"], check=True)
+        self.env = {k: os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "AI_API_KEY", "ANTHROPIC_BASE_URL")}
+        os.environ["ANTHROPIC_API_KEY"] = "test-key"
+        os.environ.pop("AI_API_KEY", None)
+        os.environ["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self):
+        os.chdir(self.old_cwd)
+        self.tmp.cleanup()
+        for k, v in self.env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def run_cli(self, *argv) -> tuple[int, str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            code = cli.run(list(argv))
+        return code, buf.getvalue()
+
+    def change_file(self):
+        with open("calc.py", "a") as f:
+            f.write(f"\ndef divide(a, b):\n    # owner: someone@example.com\n    return a / b\n")
+
+    def test_no_changes(self):
+        code, out = self.run_cli("commit")
+        self.assertEqual(code, 0)
+        self.assertIn("변경 사항이 없습니다", out)
+        self.assertEqual(FakeAPI.requests, [])
+
+    def test_missing_api_key(self):
+        os.environ.pop("ANTHROPIC_API_KEY")
+        code, out = self.run_cli("commit")
+        self.assertEqual(code, 1)
+        self.assertIn("ANTHROPIC_API_KEY 환경변수가 설정되지 않았습니다", out)
+
+    def test_all_flow_single_call(self):
+        self.change_file()
+        FakeAPI.responses = [(200, ok_message(ALL_RESULT))]
+        code, out = self.run_cli("all", "--model", "claude-opus-5-5", "--max-tokens", "5000", "--effort", "low")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(FakeAPI.requests), 1)
+        req = FakeAPI.requests[0]
+        self.assertEqual(req["headers"]["x-api-key"], "test-key")
+        self.assertEqual(req["body"]["max_tokens"], 5000)
+        self.assertEqual(req["body"]["output_config"]["effort"], "low")
+        self.assertNotIn("temperature", req["body"])
+        sent = req["body"]["messages"][0]["content"]
+        self.assertIn("divide", sent)
+        self.assertNotIn("someone@example.com", sent)  # safe-mode 기본 ON
+        for header in ("Change Summary", "Commit Message", "PR Title", "PR Body", "## How to Test"):
+            self.assertIn(header, out)
+        self.assertIn("feat(calc): 나눗셈 함수 추가", out)
+        self.assertIn("AI API 호출 횟수: 1회", out)
+
+    def test_no_safe_mode_sends_raw(self):
+        self.change_file()
+        FakeAPI.responses = [(200, ok_message({"summary": "s", "commit": ALL_RESULT["commit"]}))]
+        code, out = self.run_cli("commit", "--no-safe-mode")
+        self.assertEqual(code, 0, out)
+        self.assertIn("someone@example.com", FakeAPI.requests[0]["body"]["messages"][0]["content"])
+
+    def test_temperature_uses_legacy_version(self):
+        self.change_file()
+        FakeAPI.responses = [(200, ok_message({"summary": "s", "commit": ALL_RESULT["commit"]}))]
+        code, out = self.run_cli("commit", "--model", "claude-sonnet-4-6", "--temperature", "0.2")
+        self.assertEqual(code, 0, out)
+        req = FakeAPI.requests[0]
+        self.assertEqual(req["body"]["temperature"], 0.2)
+        self.assertEqual(req["headers"]["anthropic-version"], ai_client.LEGACY_API_VERSION)
+        self.assertNotIn("fallbacks", req["body"])
+
+    def test_auth_error_message(self):
+        self.change_file()
+        FakeAPI.responses = [(401, {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}})]
+        code, out = self.run_cli("pr")
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 401", out)
+        self.assertIn("authentication_error", out)
+
+    def test_network_error_message(self):
+        self.change_file()
+        os.environ["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:9"  # 닫힌 포트
+        code, out = self.run_cli("commit")
+        self.assertEqual(code, 1)
+        self.assertIn("네트워크 오류", out)
+
+    def test_max_tokens_truncation(self):
+        self.change_file()
+        FakeAPI.responses = [(200, {"stop_reason": "max_tokens", "content": [], "usage": {}})]
+        code, out = self.run_cli("commit", "--max-tokens", "10")
+        self.assertEqual(code, 1)
+        self.assertIn("max_tokens", out)
+
+    def test_dry_run_does_not_call_api(self):
+        self.change_file()
+        os.environ.pop("ANTHROPIC_API_KEY")
+        code, out = self.run_cli("commit", "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(FakeAPI.requests, [])
+        self.assertIn("<diff>", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
